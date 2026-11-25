@@ -7,8 +7,8 @@ parent_dir = os.path.abspath(os.path.join(current_dir, '..'))
 # Add the parent directory to sys.path
 sys.path.append(parent_dir)
 
-# Set SwanLab API Key
-os.environ.setdefault('SWANLAB_API_KEY', 'o4MGQAOSX8rGztH69Jj5P')
+# Optional experiment trackers must read credentials from the process
+# environment.  Never store API keys in source control.
 
 import logging
 import math

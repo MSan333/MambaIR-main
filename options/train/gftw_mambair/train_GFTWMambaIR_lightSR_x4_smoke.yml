@@ -1,0 +1,88 @@
+# Fast integration test. Successful completion is required before formal run.
+name: debug_GFTWMambaIR_lightSR_x4_smoke
+model_type: MambaIRv2LightModel
+scale: 4
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  train:
+    task: SR
+    name: DIV2K_FDSR_smoke
+    type: FrequencyPairedImageDataset
+    dataroot_gt:
+      - /home/guoshuaile/pyproject/data/DIV2K/DIV2K_train_HR
+    dataroot_lq:
+      - /home/guoshuaile/pyproject/data/DIV2K/DIV2K_train_LR_bicubic/X4
+    filename_tmpl: '{}x4'
+    io_backend: {type: disk}
+    gt_size: 192
+    use_hflip: true
+    use_rot: true
+    frequency_style_aug:
+      probability: 0.5
+      beta: 0.5
+      std_ratio_min: 0.67
+      std_ratio_max: 1.5
+    use_shuffle: true
+    num_worker_per_gpu: 2
+    batch_size_per_gpu: 2
+    dataset_enlarge_ratio: 1
+    prefetch_mode: ~
+
+  val:
+    name: Set5
+    type: PairedImageDataset
+    dataroot_gt: /home/guoshuaile/pyproject/data/SR/Set5/HR
+    dataroot_lq: /home/guoshuaile/pyproject/data/SR/Set5/LR_bicubic/X4
+    filename_tmpl: '{}x4'
+    io_backend: {type: disk}
+
+network_g:
+  type: GFTWMambaIR
+  upscale: 4
+  in_chans: 3
+  img_size: 48
+  img_range: 1.
+  embed_dim: 48
+  d_state: 8
+  depths: [5, 5, 5, 5]
+  num_heads: [4, 4, 4, 4]
+  window_size: 16
+  inner_rank: 32
+  num_tokens: 64
+  convffn_kernel_size: 5
+  mlp_ratio: 1.0
+  upsampler: pixelshuffledirect
+  resi_connection: 1conv
+  use_ftg: true
+  topology_block_size: 16
+  topology_prompt_scale: 0.1
+  use_lrwb: true
+  wavelet_kernel_size: 3
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  optim_g: {type: Adam, lr: !!float 2e-4, weight_decay: 0, betas: [0.9, 0.99]}
+  scheduler: {type: MultiStepLR, milestones: [10, 15], gamma: 0.5}
+  total_iter: 20
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+
+val:
+  val_freq: 20
+  save_img: false
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 4, test_y_channel: true}
+
+logger:
+  print_freq: 1
+  save_checkpoint_freq: 20
+  use_tb_logger: false
+  wandb: {project: ~, resume_id: ~}
+
+dist_params: {backend: nccl, port: 29502}
