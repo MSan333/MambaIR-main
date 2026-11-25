@@ -102,6 +102,10 @@ logger:
   print_freq: 200
   save_checkpoint_freq: !!float 5e3
   use_tb_logger: true
+  swanlab:
+    project: GFTW-MambaIR
+    description: FDSR + FTG-ASSM + LRWB, DIV2K x4, 500k iterations
+    mode: cloud
   wandb:
     project: ~
     resume_id: ~
