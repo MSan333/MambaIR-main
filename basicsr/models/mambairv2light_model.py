@@ -50,7 +50,10 @@ class MambaIRv2LightModel(SRModel):
                                             current_iter)
 
         # 指标提升时保存 best 模型
-        if is_better:
+        # During standalone testing ``path.models`` is intentionally absent.
+        # Updating metric bookkeeping is still useful, but saving checkpoints
+        # must remain a training-only side effect.
+        if is_better and self.is_train:
             logger = get_root_logger()
             logger.info(f'New best {metric}: {val:.4f} @ {current_iter} iter. '
                         f'Saving best model.')
