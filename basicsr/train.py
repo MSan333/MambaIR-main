@@ -172,6 +172,8 @@ def train_pipeline(root_path):
 
     for epoch in range(start_epoch, total_epochs + 1):
         train_sampler.set_epoch(epoch)
+        if hasattr(train_loader.dataset, 'set_iteration'):
+            train_loader.dataset.set_iteration(current_iter + 1)
         prefetcher.reset()
         train_data = prefetcher.next()
 
@@ -214,6 +216,8 @@ def train_pipeline(root_path):
 
             data_timer.start()
             iter_timer.start()
+            if hasattr(train_loader.dataset, 'set_iteration'):
+                train_loader.dataset.set_iteration(current_iter + 1)
             train_data = prefetcher.next()
         # end of iter
 

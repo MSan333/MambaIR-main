@@ -1,0 +1,44 @@
+name: test_TextureGeneralizationMambaIR_lightSR_x4
+model_type: TextureGeneralizationModel
+scale: 4
+num_gpu: 1
+manual_seed: 10
+datasets:
+  test_1: {name: Set5, type: PairedImageDataset, dataroot_gt: /home/guoshuaile/pyproject/data/SR/Set5/HR, dataroot_lq: /home/guoshuaile/pyproject/data/SR/Set5/LR_bicubic/X4, filename_tmpl: '{}x4', io_backend: {type: disk}}
+  test_2: {name: Set14, type: PairedImageDataset, dataroot_gt: /home/guoshuaile/pyproject/data/SR/Set14/HR, dataroot_lq: /home/guoshuaile/pyproject/data/SR/Set14/LR_bicubic/X4, filename_tmpl: '{}x4', io_backend: {type: disk}}
+  test_3: {name: B100, type: PairedImageDataset, dataroot_gt: /home/guoshuaile/pyproject/data/SR/B100/HR, dataroot_lq: /home/guoshuaile/pyproject/data/SR/B100/LR_bicubic/X4, filename_tmpl: '{}x4', io_backend: {type: disk}}
+  test_4: {name: Urban100, type: PairedImageDataset, dataroot_gt: /home/guoshuaile/pyproject/data/SR/Urban100/HR, dataroot_lq: /home/guoshuaile/pyproject/data/SR/Urban100/LR_bicubic/X4, filename_tmpl: '{}x4', io_backend: {type: disk}}
+  test_5: {name: Manga109, type: PairedImageDataset, dataroot_gt: /home/guoshuaile/pyproject/data/SR/Manga109/HR, dataroot_lq: /home/guoshuaile/pyproject/data/SR/Manga109/LR_bicubic/X4, filename_tmpl: '{}_LRBI_x4', io_backend: {type: disk}}
+network_g:
+  type: TextureGeneralizationMambaIR
+  upscale: 4
+  in_chans: 3
+  img_size: 48
+  img_range: 1.
+  embed_dim: 48
+  d_state: 8
+  depths: [5, 5, 5, 5]
+  num_heads: [4, 4, 4, 4]
+  window_size: 16
+  inner_rank: 32
+  num_tokens: 64
+  convffn_kernel_size: 5
+  mlp_ratio: 1.0
+  upsampler: pixelshuffledirect
+  resi_connection: 1conv
+  use_tc_lss: true
+  tc_deploy_ratio: 0.5
+  tc_block_size: 16
+  tc_prompt_scale: 0.1
+  tc_bidirectional: true
+  use_ec_hfrc: true
+  hfrc_gate_bias: -1.5
+path:
+  pretrain_network_g: experiments/TextureGeneralizationMambaIR_lightSR_x4/models/net_g_best.pth
+  strict_load_g: true
+val:
+  save_img: false
+  suffix: ~
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 4, test_y_channel: true}
+    ssim: {type: calculate_ssim, crop_border: 4, test_y_channel: true}
