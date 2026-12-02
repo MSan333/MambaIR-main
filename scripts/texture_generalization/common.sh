@@ -4,13 +4,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CONDA_SH="/opt/miniconda3/etc/profile.d/conda.sh"
 ENV_NAME="sr"
-TRAIN_CONFIG="options/train/texture_generalization/train_TextureGeneralizationMambaIR_lightSR_x4.yml"
-SMOKE_CONFIG="options/train/texture_generalization/train_TextureGeneralizationMambaIR_lightSR_x4_smoke.yml"
-TEST_CONFIG="options/test/texture_generalization/test_TextureGeneralizationMambaIR_lightSR_x4.yml"
-FULL_SESSION="texture_gen_full_x4"
-SMOKE_SESSION="texture_gen_smoke_x4"
-LOG_DIR="${PROJECT_ROOT}/screen_logs/texture_generalization"
-DEFAULT_GPU="3"
+TRAIN_CONFIG="options/train/texture_generalization/train_TextureGeneralizationMambaIR_v2_1_lightSR_x4.yml"
+SMOKE_CONFIG="options/train/texture_generalization/train_TextureGeneralizationMambaIR_v2_1_lightSR_x4_smoke.yml"
+TEST_CONFIG="options/test/texture_generalization/test_TextureGeneralizationMambaIR_v2_1_lightSR_x4.yml"
+FULL_SESSION="texture_gen_v2_1_full_x4"
+SMOKE_SESSION="texture_gen_v2_1_smoke_x4"
+LOG_DIR="${PROJECT_ROOT}/screen_logs/texture_generalization_v2_1"
+DEFAULT_GPUS="1,3"
+DEFAULT_TEST_GPU="1"
 
 if [[ ! -f "${CONDA_SH}" ]]; then
   echo "ERROR: missing Conda initialization: ${CONDA_SH}" >&2
@@ -22,6 +23,7 @@ source "${CONDA_SH}"
 conda activate "${ENV_NAME}"
 set -u
 PYTHON_BIN="${CONDA_PREFIX}/bin/python"
+TORCHRUN_BIN="${CONDA_PREFIX}/bin/torchrun"
 mkdir -p "${LOG_DIR}"
 
 screen_exists() { screen -ls 2>/dev/null | grep -Eq "[.]$1[[:space:]]"; }
@@ -33,7 +35,16 @@ show_gpu() {
 require_runtime() {
   command -v screen >/dev/null
   command -v nvidia-smi >/dev/null
+  [[ -x "${TORCHRUN_BIN}" ]]
   PYTHONPATH="${PROJECT_ROOT}" "${PYTHON_BIN}" -c 'import torch, swanlab, basicsr' >/dev/null
+}
+
+require_two_gpus() {
+  local gpu_ids="$1"
+  [[ "${gpu_ids}" =~ ^[0-9]+,[0-9]+$ ]] || {
+    echo "ERROR: expected two physical GPU ids such as 1,3; got ${gpu_ids}" >&2
+    return 1
+  }
 }
 
 launch_screen() {

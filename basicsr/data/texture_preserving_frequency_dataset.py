@@ -121,19 +121,26 @@ class TexturePreservingFrequencyDataset(PairedImageDataset):
             cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
             probability = self.end_probability + cosine * (
                 self.max_probability - self.end_probability)
-            strength_scale = 0.5 + 0.5 * cosine
+            # Remove both augmentation frequency and magnitude at the end so
+            # final low-LR fine-tuning exactly matches clean bicubic testing.
+            strength_scale = cosine
         return probability, self.max_strength * strength_scale
 
     def __getitem__(self, index):
         sample = super().__getitem__(index)
+        sample['tpfr_strength'] = sample['gt'].new_tensor(0.0)
         if self.opt['phase'] != 'train' or not self.tpfr_enabled:
             return sample
         probability, max_strength = self._schedule()
         if probability <= 0 or random.random() >= probability:
             return sample
 
-        donor_index = random.randrange(len(self.paths) - 1)
-        if donor_index >= index:
+        num_items = len(self.paths)
+        if num_items < 2:
+            return sample
+        current_index = index % num_items
+        donor_index = random.randrange(num_items - 1)
+        if donor_index >= current_index:
             donor_index += 1
         donor = PairedImageDataset.__getitem__(self, donor_index)['gt']
         target = sample['gt']

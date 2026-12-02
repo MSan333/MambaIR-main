@@ -113,7 +113,12 @@ def check_resume(opt, resume_iter):
             basename = network.replace('network_', '')
             if opt['path'].get('ignore_resume_networks') is None or (network
                                                                      not in opt['path']['ignore_resume_networks']):
-                opt['path'][name] = osp.join(opt['path']['models'], f'net_{basename}_{resume_iter}.pth')
+                latest_path = osp.join(
+                    opt['path']['models'], f'net_{basename}_latest.pth')
+                iter_path = osp.join(
+                    opt['path']['models'], f'net_{basename}_{resume_iter}.pth')
+                opt['path'][name] = (latest_path if osp.isfile(latest_path)
+                                     else iter_path)
                 print(f"Set {name} to {opt['path'][name]}")
 
         # change param_key to params in resume

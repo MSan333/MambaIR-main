@@ -14,6 +14,17 @@ class MambaIRv2LightModel(SRModel):
     只保存 latest 和 best 模型，不保存每次 checkpoint 的 per-iter 副本。
     """
 
+    def __init__(self, opt):
+        super().__init__(opt)
+        if self.is_train:
+            best_path = os.path.join(
+                self.opt['path']['training_states'], 'best_metrics.pth')
+            if os.path.isfile(best_path):
+                self.best_metric_results = torch.load(
+                    best_path, map_location='cpu')
+                get_root_logger().info(
+                    f'Restored best-metric history from {best_path}.')
+
     def save(self, epoch, current_iter):
         """Save only latest model and training state (overwrite, no per-iter copies)."""
         # 始终覆盖保存为 net_g_latest.pth
@@ -30,9 +41,17 @@ class MambaIRv2LightModel(SRModel):
                 state['optimizers'].append(o.state_dict())
             for s in self.schedulers:
                 state['schedulers'].append(s.state_dict())
+            if hasattr(self, 'best_metric_results'):
+                state['best_metric_results'] = self.best_metric_results
             save_path = os.path.join(self.opt['path']['training_states'],
                                      'latest.state')
             torch.save(state, save_path)
+
+    def resume_training(self, resume_state):
+        super().resume_training(resume_state)
+        if (not hasattr(self, 'best_metric_results') and
+                'best_metric_results' in resume_state):
+            self.best_metric_results = resume_state['best_metric_results']
 
     def _update_best_metric_result(self, dataset_name, metric, val, current_iter):
         """Update best metric and save best model when strictly improved."""
@@ -49,7 +68,8 @@ class MambaIRv2LightModel(SRModel):
         super()._update_best_metric_result(dataset_name, metric, val,
                                             current_iter)
 
-        # 指标提升时保存 best 模型
+        # Each metric owns a different file.  PSNR remains the primary
+        # ``net_g_best.pth`` used by the paper benchmark.
         # During standalone testing ``path.models`` is intentionally absent.
         # Updating metric bookkeeping is still useful, but saving checkpoints
         # must remain a training-only side effect.
@@ -57,11 +77,19 @@ class MambaIRv2LightModel(SRModel):
             logger = get_root_logger()
             logger.info(f'New best {metric}: {val:.4f} @ {current_iter} iter. '
                         f'Saving best model.')
+            metric_name = metric.lower()
+            checkpoint_name = ('best' if metric_name == 'psnr'
+                               else f'best_{metric_name}')
             if hasattr(self, 'net_g_ema'):
-                self.save_network([self.net_g, self.net_g_ema], 'net_g', 'best',
+                self.save_network([self.net_g, self.net_g_ema], 'net_g', checkpoint_name,
                                   param_key=['params', 'params_ema'])
             else:
-                self.save_network(self.net_g, 'net_g', 'best')
+                self.save_network(self.net_g, 'net_g', checkpoint_name)
+
+        if self.is_train:
+            best_path = os.path.join(
+                self.opt['path']['training_states'], 'best_metrics.pth')
+            torch.save(self.best_metric_results, best_path)
 
     # test by partitioning
     def test(self):

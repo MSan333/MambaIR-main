@@ -5,7 +5,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from basicsr.archs.mambairv2light_arch import ASSM, index_reverse, semantic_neighbor
+from basicsr.archs.mambairv2light_arch import (
+    ASSM, Selective_Scan, index_reverse, semantic_neighbor)
 
 
 def _snake_rows(size):
@@ -53,26 +54,28 @@ def _permutations(size):
 
 
 class TranslationConsistentASSM(ASSM):
-    """ASSM using two cyclic block origins and a shared bidirectional scan.
+    """Structure-routed ASSM with shifted consistency and two scan kernels.
 
-    The two origin-dependent topology ranks are fused before sorting.  This
-    removes the single fixed block grid used by v1 and exposes a differentiable
-    agreement loss.  Evaluation uses argmax routes (no Gumbel noise), which is
-    required for reproducible benchmark scores.
+    Direction descriptors are computed per channel before aggregation.  This is
+    essential because the input has already passed LayerNorm and its direct
+    channel mean is approximately zero.  Hard routes define the permutation;
+    soft routes provide stable JS-consistency and marginal-balance gradients.
     """
 
     def __init__(self, dim, d_state, input_resolution, num_tokens=64,
                  inner_rank=32, mlp_ratio=1., block_size=16,
-                 prompt_scale=0.1, bidirectional=True):
+                 prompt_scale=0.1, bidirectional=True,
+                 topology_temperature=1.0):
         super().__init__(dim, d_state, input_resolution, num_tokens,
                          inner_rank, mlp_ratio)
         self.block_size = int(block_size)
         self.shift_size = self.block_size // 2
         self.num_topologies = 5
         self.bidirectional = bool(bidirectional)
+        self.topology_temperature = float(topology_temperature)
         hidden = max(dim // 4, 8)
         self.topology_router = nn.Sequential(
-            nn.Linear(5, hidden), nn.GELU(),
+            nn.Linear(6, hidden), nn.GELU(),
             nn.Linear(hidden, self.num_topologies))
         self.topology_embedding = nn.Parameter(
             torch.empty(self.num_topologies, d_state))
@@ -81,27 +84,63 @@ class TranslationConsistentASSM(ASSM):
             torch.tensor(float(prompt_scale)))
         self.register_buffer('local_permutations',
                              _permutations(self.block_size), persistent=False)
-        self.last_consistency_loss = None
 
-    def _route(self, logits):
+        if self.bidirectional:
+            scan_dim = int(dim * mlp_ratio)
+            self.reverse_selective_scan = Selective_Scan(
+                d_model=scan_dim, d_state=d_state, expand=1)
+            self.direction_fusion_logit = nn.Parameter(torch.zeros(scan_dim))
+
+        self.last_consistency_loss = None
+        self.last_balance_loss = None
+        self.last_route_marginal = None
+        self.last_descriptor_energy = None
+
+    def _semantic_route(self, logits):
         if self.training:
             return F.gumbel_softmax(logits, tau=1.0, hard=True, dim=-1)
         ids = logits.argmax(dim=-1)
         return F.one_hot(ids, num_classes=logits.shape[-1]).to(logits.dtype)
 
-    def _descriptors(self, image):
+    def _topology_route(self, logits):
+        temperature = max(self.topology_temperature, 1e-4)
+        soft = F.softmax(logits / temperature, dim=-1)
+        if self.training:
+            hard = F.gumbel_softmax(
+                logits, tau=temperature, hard=True, dim=-1)
+        else:
+            ids = logits.argmax(dim=-1)
+            hard = F.one_hot(ids, num_classes=logits.shape[-1]).to(logits.dtype)
+        return hard, soft
+
+    def _descriptors(self, feature):
+        """Return normalized directional energies and signed anisotropies."""
         block = self.block_size
-        gx = F.pad(image[:, :, 1:] - image[:, :, :-1], (0, 1, 0, 0))
-        gy = F.pad(image[:, 1:, :] - image[:, :-1, :], (0, 0, 0, 1))
-        gd1 = F.pad(image[:, 1:, 1:] - image[:, :-1, :-1], (0, 1, 0, 1))
-        gd2 = F.pad(image[:, 1:, :-1] - image[:, :-1, 1:], (1, 0, 0, 1))
+        gx = F.pad(feature[:, :, :, 1:] - feature[:, :, :, :-1],
+                   (0, 1, 0, 0))
+        gy = F.pad(feature[:, :, 1:, :] - feature[:, :, :-1, :],
+                   (0, 0, 0, 1))
+        gd1 = F.pad(feature[:, :, 1:, 1:] - feature[:, :, :-1, :-1],
+                    (0, 1, 0, 1))
+        gd2 = F.pad(feature[:, :, 1:, :-1] - feature[:, :, :-1, 1:],
+                    (1, 0, 0, 1))
 
         def pool(value):
-            return F.avg_pool2d(value.abs().unsqueeze(1), block, block).flatten(1)
+            energy = value.abs().mean(dim=1, keepdim=True)
+            return F.avg_pool2d(energy, block, block).flatten(1)
 
         ex, ey, ed1, ed2 = pool(gx), pool(gy), pool(gd1), pool(gd2)
-        coherence = (ex - ey).abs() / (ex + ey + 1e-6)
-        return torch.stack([ex, ey, ed1, ed2, coherence], dim=-1)
+        energy = torch.stack([ex, ey, ed1, ed2], dim=-1)
+        scale = energy.mean(dim=-1, keepdim=True).clamp_min(1e-6)
+        normalized = torch.log1p(energy / scale)
+        anisotropy_xy = (ex - ey) / (ex + ey + 1e-6)
+        anisotropy_diag = (ed1 - ed2) / (ed1 + ed2 + 1e-6)
+        descriptors = torch.cat([
+            normalized,
+            anisotropy_xy.unsqueeze(-1),
+            anisotropy_diag.unsqueeze(-1)], dim=-1)
+        self.last_descriptor_energy = energy.mean().detach()
+        return descriptors
 
     def _rank(self, route_ids, height, width):
         block = self.block_size
@@ -122,23 +161,40 @@ class TranslationConsistentASSM(ASSM):
         rank.scatter_(1, global_order, positions.view(1, -1).expand(batch, -1))
         return rank
 
-    def _partition(self, image, shift):
-        batch, height, width = image.shape
-        shifted = torch.roll(image, shifts=(-shift, -shift), dims=(1, 2))
+    def _partition(self, feature, shift):
+        batch, _, height, width = feature.shape
+        shifted = torch.roll(feature, shifts=(-shift, -shift), dims=(2, 3))
         logits = self.topology_router(self._descriptors(shifted))
-        policy = self._route(logits)
-        route_ids = policy.detach().argmax(dim=-1)
+        hard_policy, soft_policy = self._topology_route(logits)
+        route_ids = hard_policy.detach().argmax(dim=-1)
         rank = self._rank(route_ids, height, width).view(batch, height, width)
-
         blocks_h, blocks_w = height // self.block_size, width // self.block_size
-        dense_policy = policy.view(batch, blocks_h, blocks_w, self.num_topologies)
-        dense_policy = dense_policy.repeat_interleave(self.block_size, 1)
-        dense_policy = dense_policy.repeat_interleave(self.block_size, 2)
+
+        def expand(policy):
+            dense = policy.view(
+                batch, blocks_h, blocks_w, self.num_topologies)
+            dense = dense.repeat_interleave(self.block_size, 1)
+            return dense.repeat_interleave(self.block_size, 2)
+
+        dense_hard = expand(hard_policy)
+        dense_soft = expand(soft_policy)
         if shift:
             rank = torch.roll(rank, shifts=(shift, shift), dims=(1, 2))
-            dense_policy = torch.roll(
-                dense_policy, shifts=(shift, shift), dims=(1, 2))
-        return rank.flatten(1), dense_policy
+            dense_hard = torch.roll(
+                dense_hard, shifts=(shift, shift), dims=(1, 2))
+            dense_soft = torch.roll(
+                dense_soft, shifts=(shift, shift), dims=(1, 2))
+        return rank.flatten(1), dense_hard, dense_soft
+
+    @staticmethod
+    def _js_divergence(probability_a, probability_b):
+        eps = 1e-7
+        probability_a = probability_a.clamp_min(eps)
+        probability_b = probability_b.clamp_min(eps)
+        mixture = 0.5 * (probability_a + probability_b)
+        kl_a = (probability_a * (probability_a.log() - mixture.log())).sum(-1)
+        kl_b = (probability_b * (probability_b.log() - mixture.log())).sum(-1)
+        return 0.5 * (kl_a + kl_b).mean()
 
     def forward(self, x, x_size, token):
         batch, length, channels = x.shape
@@ -149,18 +205,25 @@ class TranslationConsistentASSM(ASSM):
                 f'TC-LSS block size {self.block_size}.')
 
         full_embedding = self.embeddingB.weight @ token.weight
-        semantic_policy = self._route(self.route(x))
+        semantic_policy = self._semantic_route(self.route(x))
         semantic_ids = semantic_policy.detach().argmax(dim=-1)
         semantic_prompt = semantic_policy @ full_embedding
 
-        image = x.view(batch, height, width, channels).mean(dim=-1)
-        rank_0, policy_0 = self._partition(image, 0)
-        rank_1, policy_1 = self._partition(image, self.shift_size)
+        feature = x.transpose(1, 2).reshape(
+            batch, channels, height, width).contiguous()
+        rank_0, hard_0, soft_0 = self._partition(feature, 0)
+        rank_1, hard_1, soft_1 = self._partition(feature, self.shift_size)
         topology_rank = 0.5 * (rank_0.to(x.dtype) + rank_1.to(x.dtype))
-        dense_policy = 0.5 * (policy_0 + policy_1)
-        self.last_consistency_loss = F.smooth_l1_loss(policy_0, policy_1)
+        dense_hard = 0.5 * (hard_0 + hard_1)
 
-        topology_prompt = dense_policy @ self.topology_embedding
+        self.last_consistency_loss = self._js_divergence(soft_0, soft_1)
+        marginal = 0.5 * (soft_0 + soft_1).mean(dim=(0, 1, 2))
+        marginal = marginal.clamp_min(1e-7)
+        self.last_balance_loss = (
+            marginal * (marginal.log() + math.log(self.num_topologies))).sum()
+        self.last_route_marginal = marginal.detach()
+
+        topology_prompt = dense_hard @ self.topology_embedding
         topology_prompt = topology_prompt.reshape(batch, length, self.d_state)
         prompt = semantic_prompt + self.topology_prompt_scale * topology_prompt
 
@@ -168,9 +231,7 @@ class TranslationConsistentASSM(ASSM):
         sort_indices = torch.argsort(sort_key, dim=-1)
         reverse_indices = index_reverse(sort_indices)
 
-        projected = x.permute(0, 2, 1).reshape(
-            batch, channels, height, width).contiguous()
-        projected = self.in_proj(projected)
+        projected = self.in_proj(feature)
         projected = projected * torch.sigmoid(self.CPE(projected))
         projected = projected.flatten(2).transpose(1, 2).contiguous()
         sequence = semantic_neighbor(projected, sort_indices)
@@ -178,9 +239,10 @@ class TranslationConsistentASSM(ASSM):
 
         forward = self.selectiveScan(sequence, sorted_prompt)
         if self.bidirectional:
-            backward = self.selectiveScan(
+            backward = self.reverse_selective_scan(
                 sequence.flip(1), sorted_prompt.flip(1)).flip(1)
-            scanned = 0.5 * (forward + backward)
+            fusion = torch.sigmoid(self.direction_fusion_logit).view(1, 1, -1)
+            scanned = fusion * forward + (1.0 - fusion) * backward
         else:
             scanned = forward
         scanned = self.out_proj(self.out_norm(scanned))

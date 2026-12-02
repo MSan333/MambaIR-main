@@ -1,5 +1,9 @@
 """GPU component checks for the three texture-generalization innovations."""
+import os
+import tempfile
+
 import torch
+import torch.nn.functional as F
 
 from basicsr.archs.mambairv2light_arch import MambaIRv2Light
 from basicsr.archs.modules.error_conditioned_wavelet import (
@@ -9,6 +13,8 @@ from basicsr.archs.texture_generalization_mambair_arch import (
     TextureGeneralizationMambaIR)
 from basicsr.data.texture_preserving_frequency_dataset import (
     haar_dwt, haar_iwt, phase_preserving_band_mix)
+from basicsr.models.mambairv2light_model import MambaIRv2LightModel
+from basicsr.utils.misc import check_resume
 
 
 def network_kwargs():
@@ -56,6 +62,34 @@ def main():
     deterministic_error = (scan_a - scan_b).abs().max().item()
     assert deterministic_error == 0.0, deterministic_error
 
+    # Regression for the v2 LayerNorm-blind descriptor: the direct channel
+    # mean is ~0, while per-channel directional energy must remain non-zero.
+    normalized = F.layer_norm(tokens, (48,))
+    direct_mean = normalized.mean(dim=-1).abs().max().item()
+    descriptor = scan._descriptors(
+        normalized.transpose(1, 2).reshape(1, 48, 16, 16))
+    assert direct_mean < 1e-5, direct_mean
+    assert descriptor.abs().mean().item() > 1e-3, descriptor.abs().mean().item()
+
+    train_scan = TranslationConsistentASSM(
+        dim=48, d_state=8, input_resolution=(32, 32), num_tokens=64,
+        inner_rank=32, mlp_ratio=1.0, block_size=16,
+        prompt_scale=0.1, bidirectional=True).to(device).train()
+    train_tokens = torch.randn(
+        2, 32 * 32, 48, device=device, requires_grad=True)
+    train_output = train_scan(train_tokens, (32, 32), token)
+    route_loss = (train_scan.last_consistency_loss +
+                  0.1 * train_scan.last_balance_loss)
+    (train_output.mean() + route_loss).backward()
+    assert train_scan.last_consistency_loss.item() > 0
+    assert torch.isfinite(train_scan.last_balance_loss)
+    assert train_scan.topology_router[-1].weight.grad.abs().sum().item() > 0
+    reverse_gradient = sum(
+        value.grad.abs().sum().item()
+        for value in train_scan.reverse_selective_scan.parameters()
+        if value.grad is not None)
+    assert reverse_gradient > 0, reverse_gradient
+
     torch.manual_seed(17)
     baseline = MambaIRv2Light(**network_kwargs()).to(device).eval()
     torch.manual_seed(17)
@@ -75,28 +109,85 @@ def main():
         tc_block_size=16, tc_bidirectional=True,
         use_ec_hfrc=True).to(device).train()
     output = full(test_input)
-    loss = output.mean() + 0.002 * full.get_scan_consistency_loss()
+    consistency, balance = full.get_scan_auxiliary_losses()
+    loss = output.mean() + 0.002 * consistency + 0.0002 * balance
     loss.backward()
     topology_gradient = sum(
         parameter.grad.abs().sum().item()
         for name, parameter in full.named_parameters()
         if 'topology_router' in name and parameter.grad is not None)
-    correction_gradient = full.hf_residual_correction.correction.weight.grad.abs().sum().item()
+    correction_gradient = sum(
+        module.correction.weight.grad.abs().sum().item()
+        for module in full.hf_residual_corrections.values())
     assert topology_gradient > 0, topology_gradient
     assert correction_gradient > 0, correction_gradient
     assert output.shape == (1, 3, 64, 64), output.shape
 
-    baseline_params = sum(parameter.numel() for parameter in baseline.parameters())
-    full_params = sum(parameter.numel() for parameter in full.parameters())
+    parameter_kwargs = network_kwargs()
+    parameter_kwargs['depths'] = [5, 5, 5, 5]
+    baseline_for_params = MambaIRv2Light(**parameter_kwargs)
+    full_for_params = TextureGeneralizationMambaIR(
+        **parameter_kwargs, use_tc_lss=True, tc_deploy_ratio=0.5,
+        tc_block_size=16, tc_bidirectional=True, use_ec_hfrc=True,
+        hfrc_stages=[2, 4])
+    baseline_params = sum(
+        parameter.numel() for parameter in baseline_for_params.parameters())
+    full_params = sum(
+        parameter.numel() for parameter in full_for_params.parameters())
     overhead = (full_params / baseline_params - 1.0) * 100
-    assert overhead < 10.0, overhead
+    assert overhead < 8.0, overhead
+
+    # Verify DataLoader default_collate works when a batch mixes TPFR-augmented
+    # and unaugmented samples (regression check for KeyError: 'tpfr_strength').
+    from torch.utils.data._utils.collate import default_collate
+    mixed_batch = [
+        {'lq': torch.rand(3, 48, 48), 'gt': torch.rand(3, 192, 192),
+         'lq_path': 'a', 'gt_path': 'a', 'tpfr_strength': torch.tensor(0.0)},
+        {'lq': torch.rand(3, 48, 48), 'gt': torch.rand(3, 192, 192),
+         'lq_path': 'b', 'gt_path': 'b', 'tpfr_strength': torch.tensor(0.2)},
+    ]
+    collated = default_collate(mixed_batch)
+    assert collated['tpfr_strength'].shape == (2,), collated['tpfr_strength'].shape
+
+    # PSNR and SSIM improvements must never overwrite the same checkpoint.
+    with tempfile.TemporaryDirectory() as temporary:
+        policy_model = object.__new__(MambaIRv2LightModel)
+        policy_model.is_train = True
+        policy_model.opt = {'path': {'training_states': temporary}}
+        policy_model.net_g = object()
+        policy_model.best_metric_results = {
+            'validation': {
+                'psnr': {'better': 'higher', 'val': 30.0, 'iter': 1},
+                'ssim': {'better': 'higher', 'val': 0.8, 'iter': 1}}}
+        saved_names = []
+        policy_model.save_network = lambda *args, **kwargs: saved_names.append(args[2])
+        policy_model._update_best_metric_result('validation', 'psnr', 30.1, 2)
+        policy_model._update_best_metric_result('validation', 'ssim', 0.81, 3)
+        assert saved_names == ['best', 'best_ssim'], saved_names
+        assert os.path.isfile(os.path.join(temporary, 'best_metrics.pth'))
+
+        models = os.path.join(temporary, 'models')
+        os.makedirs(models)
+        latest = os.path.join(models, 'net_g_latest.pth')
+        open(latest, 'wb').close()
+        resume_opt = {
+            'path': {'resume_state': 'latest.state', 'models': models,
+                     'pretrain_network_g': None},
+            'network_g': {}}
+        check_resume(resume_opt, 5000)
+        assert resume_opt['path']['pretrain_network_g'] == latest
     print(f'PASS inverse_error={inverse_error:.3e}')
     print(f'PASS phase_sign_preserved=True')
     print(f'PASS eval_deterministic_error={deterministic_error:.3e}')
+    print(f'PASS layernorm_mean={direct_mean:.3e} descriptor_active=True')
+    print(f'PASS js={train_scan.last_consistency_loss.item():.3e} '
+          f'balance={train_scan.last_balance_loss.item():.3e}')
+    print(f'PASS reverse_gradient={reverse_gradient:.3e}')
     print(f'PASS fallback_error={fallback_error:.3e}')
     print(f'PASS topology_gradient={topology_gradient:.3e}')
     print(f'PASS correction_gradient={correction_gradient:.3e}')
     print(f'PASS params={full_params:,} overhead={overhead:.2f}%')
+    print('PASS checkpoint_policy=psnr_primary,ssim_separate,latest_resume')
 
 
 if __name__ == '__main__':
