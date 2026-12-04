@@ -7,6 +7,7 @@ cd "${PROJECT_ROOT}"
 CUDA_VISIBLE_DEVICES="${GPU_ID}" PYTHONPATH=. "${PYTHON_BIN}" -m pytest -q \
   tests/test_v3_scan_routing.py \
   tests/test_v3_hfrc.py \
-  tests/test_v3_texture_self_similarity_loss.py \
+  tests/test_v3_texture_self_similarity_loss.py
+CUDA_VISIBLE_DEVICES="${GPU_ID}" PYTHONPATH=. "${PYTHON_BIN}" \
   tests/test_texture_generalization_components.py
 
