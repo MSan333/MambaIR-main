@@ -215,7 +215,9 @@ class TranslationConsistentASSM(ASSM):
         mixture = 0.5 * (probability_a + probability_b)
         kl_a = (probability_a * (probability_a.log() - mixture.log())).sum(-1)
         kl_b = (probability_b * (probability_b.log() - mixture.log())).sum(-1)
-        return 0.5 * (kl_a + kl_b).mean()
+        # Numerical round-off can make an exact-zero JS divergence very
+        # slightly negative in float32; the mathematical quantity is >= 0.
+        return (0.5 * (kl_a + kl_b).mean()).clamp_min(0.0)
 
     def _route_objectives(self, probability_a, probability_b):
         """Return consistency and confident-but-balanced routing objectives.

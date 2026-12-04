@@ -96,7 +96,7 @@ train:
   gradient_opt: {loss_weight: 0.005}
   texture_self_similarity_opt:
     type: TextureSelfSimilarityLoss
-    loss_weight: 0.01
+    loss_weight: 0.001
     patch_size: 3
     downsample: 4
     max_grid_size: 12
@@ -109,7 +109,7 @@ train:
   scan_consistency_weight: 0.002
   scan_balance_weight: 0.0002
   scan_conditional_entropy_weight: 0.0002
-  scan_confidence_weight: 0.00005
+  scan_confidence_weight: 0.0001
   topology_temperature_schedule:
     start_iter: 0
     end_iter: 50000
