@@ -19,7 +19,10 @@ class TextureGeneralizationMambaIR(MambaIRv2Light):
                  tc_block_size=16, tc_prompt_scale=0.1,
                  tc_bidirectional=True, tc_topology_temperature=1.0,
                  use_ec_hfrc=True, hfrc_stages=(2, 4),
-                 hfrc_gate_bias=-1.5, **kwargs):
+                 hfrc_gate_bias=-1.5,
+                 hfrc_use_shared_large_kernel=False,
+                 hfrc_large_kernel_ratio=0.25,
+                 hfrc_large_kernel_size=13, **kwargs):
         super().__init__(*args, **kwargs)
         self.use_tc_lss = bool(use_tc_lss)
         self.use_ec_hfrc = bool(use_ec_hfrc)
@@ -53,7 +56,10 @@ class TextureGeneralizationMambaIR(MambaIRv2Light):
                     f'HFRC stages {invalid} outside 1..{self.num_layers}.')
             self.hf_residual_corrections = torch.nn.ModuleDict({
                 str(stage): ErrorConditionedHFResidualCorrection(
-                    self.embed_dim, gate_bias=hfrc_gate_bias)
+                    self.embed_dim, gate_bias=hfrc_gate_bias,
+                    use_shared_large_kernel=hfrc_use_shared_large_kernel,
+                    large_kernel_ratio=hfrc_large_kernel_ratio,
+                    large_kernel_size=hfrc_large_kernel_size)
                 for stage in self.hfrc_stages
             })
         else:
@@ -98,6 +104,54 @@ class TextureGeneralizationMambaIR(MambaIRv2Light):
         balance = (torch.stack(balance_losses).mean()
                    if balance_losses else zero)
         return consistency, balance
+
+    def get_scan_routing_losses(self):
+        """Return v3 confident-routing objectives without breaking v2 APIs."""
+        conditional_entropies = []
+        confidences = []
+        for module in self.modules():
+            if not isinstance(module, TranslationConsistentASSM):
+                continue
+            if module.last_conditional_entropy_loss is not None:
+                conditional_entropies.append(
+                    module.last_conditional_entropy_loss)
+            if module.last_confidence_loss is not None:
+                confidences.append(module.last_confidence_loss)
+        zero = next(self.parameters()).new_zeros(())
+        conditional_entropy = (
+            torch.stack(conditional_entropies).mean()
+            if conditional_entropies else zero)
+        confidence = (torch.stack(confidences).mean()
+                      if confidences else zero)
+        return conditional_entropy, confidence
+
+    def get_scan_diagnostics(self):
+        """Aggregate detached routing diagnostics for logging and acceptance."""
+        modules = [module for module in self.modules()
+                   if isinstance(module, TranslationConsistentASSM)]
+        zero = next(self.parameters()).new_zeros(())
+
+        def mean(attribute):
+            values = [getattr(module, attribute) for module in modules
+                      if getattr(module, attribute) is not None]
+            return torch.stack(values).mean() if values else zero
+
+        histograms = [module.last_hard_route_histogram for module in modules
+                      if module.last_hard_route_histogram is not None]
+        histogram = (torch.stack(histograms).mean(0) if histograms
+                     else zero.new_zeros(5))
+        return {
+            'pmax': mean('last_route_pmax'),
+            'entropy': mean('last_route_entropy'),
+            'hard_agreement': mean('last_shift_hard_agreement'),
+            'histogram': histogram,
+        }
+
+    def set_scan_temperature(self, temperature):
+        """Set the non-persistent topology temperature in every TC-LSS layer."""
+        for module in self.modules():
+            if isinstance(module, TranslationConsistentASSM):
+                module.set_topology_temperature(temperature)
 
     def get_scan_consistency_loss(self):
         """Backward-compatible accessor used by early v2 experiments."""

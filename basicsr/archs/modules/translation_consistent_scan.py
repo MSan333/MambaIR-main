@@ -59,7 +59,11 @@ class TranslationConsistentASSM(ASSM):
     Direction descriptors are computed per channel before aggregation.  This is
     essential because the input has already passed LayerNorm and its direct
     channel mean is approximately zero.  Hard routes define the permutation;
-    soft routes provide stable JS-consistency and marginal-balance gradients.
+    soft routes provide stable JS-consistency and mutual-information routing
+    gradients.  A single, unshifted hard route defines the scan permutation;
+    the shifted view is used only as an aligned consistency target.  This
+    avoids averaging two ranks, which does not in general produce a valid
+    local scan permutation.
     """
 
     def __init__(self, dim, d_state, input_resolution, num_tokens=64,
@@ -93,7 +97,14 @@ class TranslationConsistentASSM(ASSM):
 
         self.last_consistency_loss = None
         self.last_balance_loss = None
+        self.last_conditional_entropy_loss = None
+        self.last_mutual_information_loss = None
+        self.last_confidence_loss = None
         self.last_route_marginal = None
+        self.last_route_pmax = None
+        self.last_route_entropy = None
+        self.last_hard_route_histogram = None
+        self.last_shift_hard_agreement = None
         self.last_descriptor_energy = None
 
     def _semantic_route(self, logits):
@@ -105,13 +116,23 @@ class TranslationConsistentASSM(ASSM):
     def _topology_route(self, logits):
         temperature = max(self.topology_temperature, 1e-4)
         soft = F.softmax(logits / temperature, dim=-1)
+        ids = soft.argmax(dim=-1)
+        hard = F.one_hot(ids, num_classes=logits.shape[-1]).to(logits.dtype)
         if self.training:
-            hard = F.gumbel_softmax(
-                logits, tau=temperature, hard=True, dim=-1)
-        else:
-            ids = logits.argmax(dim=-1)
-            hard = F.one_hot(ids, num_classes=logits.shape[-1]).to(logits.dtype)
+            # Deterministic straight-through routing removes the train/eval
+            # mismatch caused by sampling almost-uniform Gumbel routes while
+            # retaining gradients from the main reconstruction objective.
+            hard = hard + soft - soft.detach()
         return hard, soft
+
+    def set_topology_temperature(self, temperature):
+        """Update routing temperature without adding checkpoint state."""
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError(
+                f'topology temperature must be finite and positive, got '
+                f'{temperature}.')
+        self.topology_temperature = temperature
 
     def _descriptors(self, feature):
         """Return normalized directional energies and signed anisotropies."""
@@ -196,6 +217,51 @@ class TranslationConsistentASSM(ASSM):
         kl_b = (probability_b * (probability_b.log() - mixture.log())).sum(-1)
         return 0.5 * (kl_a + kl_b).mean()
 
+    def _route_objectives(self, probability_a, probability_b):
+        """Return consistency and confident-but-balanced routing objectives.
+
+        Minimizing only shifted JS divergence and marginal KL has the trivial
+        solution ``p(route | block) = Uniform``.  Adding conditional entropy
+        yields, up to the constant ``log(K)``, the negative mutual information
+        objective ``H(route | block) - H(route)``: assignments are encouraged
+        to be confident while the batch marginal remains balanced.
+        """
+        eps = 1e-7
+        probability_a = probability_a.clamp_min(eps)
+        probability_b = probability_b.clamp_min(eps)
+        consistency = self._js_divergence(probability_a, probability_b)
+        conditional_entropy = -0.5 * (
+            (probability_a * probability_a.log()).sum(-1).mean() +
+            (probability_b * probability_b.log()).sum(-1).mean())
+        marginal = 0.5 * (probability_a + probability_b).mean(
+            dim=(0, 1, 2))
+        marginal = marginal.clamp_min(eps)
+        marginal_balance = (
+            marginal * (marginal.log() + math.log(self.num_topologies))).sum()
+        mutual_information = conditional_entropy + marginal_balance
+        confidence = 1.0 - 0.5 * (
+            probability_a.max(dim=-1).values.mean() +
+            probability_b.max(dim=-1).values.mean())
+        return (consistency, marginal_balance, conditional_entropy,
+                mutual_information, confidence, marginal)
+
+    def _record_route_diagnostics(self, soft_0, soft_1, hard_0, hard_1):
+        """Store detached diagnostics used to detect uniform route collapse."""
+        entropy = -0.5 * (
+            (soft_0.clamp_min(1e-7) * soft_0.clamp_min(1e-7).log())
+            .sum(-1).mean() +
+            (soft_1.clamp_min(1e-7) * soft_1.clamp_min(1e-7).log())
+            .sum(-1).mean())
+        pmax = 0.5 * (
+            soft_0.max(dim=-1).values.mean() +
+            soft_1.max(dim=-1).values.mean())
+        histogram = 0.5 * (hard_0 + hard_1).mean(dim=(0, 1, 2))
+        agreement = (hard_0.argmax(dim=-1) == hard_1.argmax(dim=-1)).float().mean()
+        self.last_route_pmax = pmax.detach()
+        self.last_route_entropy = entropy.detach()
+        self.last_hard_route_histogram = histogram.detach()
+        self.last_shift_hard_agreement = agreement.detach()
+
     def forward(self, x, x_size, token):
         batch, length, channels = x.shape
         height, width = x_size
@@ -212,16 +278,18 @@ class TranslationConsistentASSM(ASSM):
         feature = x.transpose(1, 2).reshape(
             batch, channels, height, width).contiguous()
         rank_0, hard_0, soft_0 = self._partition(feature, 0)
-        rank_1, hard_1, soft_1 = self._partition(feature, self.shift_size)
-        topology_rank = 0.5 * (rank_0.to(x.dtype) + rank_1.to(x.dtype))
-        dense_hard = 0.5 * (hard_0 + hard_1)
+        _, hard_1, soft_1 = self._partition(feature, self.shift_size)
+        # rank_0 is a true permutation assembled from one legal scan topology
+        # per unshifted block.  The shifted view supervises the router only.
+        topology_rank = rank_0.to(x.dtype)
+        dense_hard = hard_0
 
-        self.last_consistency_loss = self._js_divergence(soft_0, soft_1)
-        marginal = 0.5 * (soft_0 + soft_1).mean(dim=(0, 1, 2))
-        marginal = marginal.clamp_min(1e-7)
-        self.last_balance_loss = (
-            marginal * (marginal.log() + math.log(self.num_topologies))).sum()
+        (self.last_consistency_loss, self.last_balance_loss,
+         self.last_conditional_entropy_loss,
+         self.last_mutual_information_loss, self.last_confidence_loss,
+         marginal) = self._route_objectives(soft_0, soft_1)
         self.last_route_marginal = marginal.detach()
+        self._record_route_diagnostics(soft_0, soft_1, hard_0, hard_1)
 
         topology_prompt = dense_hard @ self.topology_embedding
         topology_prompt = topology_prompt.reshape(batch, length, self.d_state)

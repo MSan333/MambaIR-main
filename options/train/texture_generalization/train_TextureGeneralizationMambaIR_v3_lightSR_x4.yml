@@ -1,0 +1,145 @@
+# v3 continuation: confident legal routing + partial-channel large-kernel HFRC
+# + texture-gated self-similarity alignment. Fine-tune from the completed v2.1
+# EMA best; do not use this file until that checkpoint is frozen.
+name: TextureGeneralizationMambaIR_v3_continuity_erf_selfsim_lightSR_x4
+model_type: TextureGeneralizationModel
+scale: 4
+num_gpu: 2
+manual_seed: 10
+
+datasets:
+  train:
+    task: SR
+    name: DIV2K_v3_clean_finetune
+    type: TexturePreservingFrequencyDataset
+    dataroot_gt: [/home/guoshuaile/pyproject/data/DIV2K/DIV2K_train_HR]
+    dataroot_lq: [/home/guoshuaile/pyproject/data/DIV2K/DIV2K_train_LR_bicubic/X4]
+    filename_tmpl: '{}x4'
+    io_backend: {type: disk}
+    gt_size: 192
+    use_hflip: true
+    use_rot: true
+    tpfr:
+      enabled: false
+      start_probability: 0.0
+      max_probability: 0.0
+      end_probability: 0.0
+      warmup_iter: 0
+      decay_start_iter: 0
+      total_iter: 80000
+      max_strength: 0.0
+    use_shuffle: true
+    num_worker_per_gpu: 8
+    batch_size_per_gpu: 16
+    dataset_enlarge_ratio: 100
+    prefetch_mode: ~
+
+  val:
+    name: DIV2K_valid
+    type: PairedImageDataset
+    dataroot_gt: /home/guoshuaile/pyproject/data/DIV2K/DIV2K_valid_HR
+    dataroot_lq: /home/guoshuaile/pyproject/data/DIV2K/DIV2K_valid_LR_bicubic/X4
+    filename_tmpl: '{}x4'
+    io_backend: {type: disk}
+
+network_g:
+  type: TextureGeneralizationMambaIR
+  upscale: 4
+  in_chans: 3
+  img_size: 64
+  img_range: 1.
+  embed_dim: 48
+  d_state: 8
+  depths: [5, 5, 5, 5]
+  num_heads: [4, 4, 4, 4]
+  window_size: 16
+  inner_rank: 32
+  num_tokens: 64
+  convffn_kernel_size: 5
+  mlp_ratio: 1.0
+  upsampler: pixelshuffledirect
+  resi_connection: 1conv
+  use_tc_lss: true
+  tc_deploy_ratio: 0.5
+  tc_block_size: 16
+  tc_prompt_scale: 0.1
+  tc_bidirectional: true
+  tc_topology_temperature: 1.0
+  use_ec_hfrc: true
+  hfrc_stages: [2, 4]
+  hfrc_gate_bias: -1.5
+  hfrc_use_shared_large_kernel: true
+  hfrc_large_kernel_ratio: 0.25
+  hfrc_large_kernel_size: 13
+
+path:
+  pretrain_network_g: /home/guoshuaile/pyproject/MambaIR-main-v2_1-ccfa/experiments/TextureGeneralizationMambaIR_v2_1_ccfa_lightSR_x4/models/net_g_best.pth
+  param_key_g: params_ema
+  strict_load_g: false
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  optim_g:
+    type: Adam
+    lr: !!float 5e-5
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [40000, 60000, 70000, 75000]
+    gamma: 0.5
+  total_iter: 80000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  high_frequency_opt: {loss_weight: 0.005}
+  gradient_opt: {loss_weight: 0.005}
+  texture_self_similarity_opt:
+    type: TextureSelfSimilarityLoss
+    loss_weight: 0.01
+    patch_size: 3
+    downsample: 4
+    max_grid_size: 12
+    neighbor_radius: 2
+    local_weight: 1.0
+    global_weight: 0.25
+    texture_temperature: 1.0
+    texture_floor: 0.0
+    lr_prior_weight: 0.05
+  scan_consistency_weight: 0.002
+  scan_balance_weight: 0.0002
+  scan_conditional_entropy_weight: 0.0002
+  scan_confidence_weight: 0.00005
+  topology_temperature_schedule:
+    start_iter: 0
+    end_iter: 50000
+    start_temperature: 1.0
+    end_temperature: 0.3
+  auxiliary_loss_schedule:
+    start_iter: 40000
+    end_iter: 65000
+    min_scale: 0.0
+  texture_self_similarity_schedule:
+    start_iter: 35000
+    end_iter: 60000
+    min_scale: 0.0
+
+val:
+  val_freq: !!float 5e3
+  save_img: false
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 4, test_y_channel: true}
+    ssim: {type: calculate_ssim, crop_border: 4, test_y_channel: true}
+
+logger:
+  print_freq: 200
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  swanlab:
+    project: TextureGeneralization-MambaIR-v3
+    description: v2.1 EMA fine-tune with confident legal routing, shared large-kernel HFRC, and texture self-similarity
+    mode: cloud
+  wandb: {project: ~, resume_id: ~}
+
+dist_params: {backend: nccl, port: 29612}
+
