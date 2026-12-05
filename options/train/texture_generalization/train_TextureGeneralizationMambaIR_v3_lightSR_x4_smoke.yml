@@ -57,7 +57,7 @@ network_g:
   hfrc_large_kernel_ratio: 0.25
   hfrc_large_kernel_size: 13
 path:
-  pretrain_network_g: /home/guoshuaile/pyproject/MambaIR-main-v2_1-ccfa/experiments/TextureGeneralizationMambaIR_v2_1_ccfa_lightSR_x4/models/net_g_best_340000.pth
+  pretrain_network_g: /home/guoshuaile/pyproject/MambaIR-main-v2_1-ccfa/experiments/TextureGeneralizationMambaIR_v2_1_ccfa_lightSR_x4/models/net_g_best_445000.pth
   param_key_g: params_ema
   strict_load_g: false
   resume_state: ~
